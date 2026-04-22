@@ -101,8 +101,13 @@ label_{i,T} = (open_{i, T+5_calendar, holiday-forward-fill}
 | 数据抓取（价格） | 2018-01-01 ~ 2026-04-24 | 60 日 warm-up + label 所需的 T+5 未来价 |
 | 有效训练样本（T 日）| 2020-04-01 ~ 2026-02-27 | 主训练。val 月之前，用于多折训练 |
 | 滚动 CV val（T 日）| 2025-12 ~ 2026-04-03 | 5-fold（详见 §5.1）|
-| 最终重训（T 日）| 2020-04-01 ~ 2026-04-17 | 提交前用 CV 选定超参重训；T 日上界 = 04-17 因为 T+5 label 需 04-24 开盘价（我们最后一个可观测日）|
+| 最终重训（T 日）| 2020-04-01 ~ 2026-04-17 | 提交前用 CV 选定超参重训（详见下方说明）|
 | 推理目标（无 label）| T = 2026-04-24 | 真实预测目标，用于生成 result.csv |
+
+**最终重训截止为 2026-04-17 的规则说明**：
+- T 日上界取 04-17 是**保守选择**：04-17 的 T+5 label 需要 04-24 开盘价（我们最后一个可观测日，正好够）
+- 2026-04-20 及之后理论上仍能按 holiday-forward-fill 公式构造标签，但那些样本的实际持有 horizon 被压缩（T+5 撞到 W1 评估窗口的 04-27 ~ 04-30，与未来价格信息同日期），**既有泄漏风险也与训练 horizon 一致性冲突**
+- 因此显式规则：**尽管按 holiday-forward-fill 公式后续少数交易日可构造压缩后的标签，但为保持训练 horizon 与比赛目标近似一致、避开与评估窗口的数据重叠，最终重训不纳入 2026-04-20 及之后的尾部样本。**
 
 ### 3.3 特征族（总计 ≈ 228 维）
 
@@ -143,6 +148,10 @@ label_{i,T} = (open_{i, T+5_calendar, holiday-forward-fill}
 **挂载边界**（关键约束，来自赛事规范）：
 - `data/`、`output/`、`temp/` 是赛事方通过 `docker-compose.yml` 挂载的目录，**镜像内放的东西会被 mount 遮盖**
 - `code/`、`model/` 是 docker-internal，镜像内烘进的文件在运行时可见
+
+**职责边界（强制）**：
+- `data/` 的角色 = **"赛事方输入增量入口"**，不是我们自备数据的持久目录；镜像内往 `data/` 放任何东西都会被挂载遮盖，因此不要依赖
+- `model/baked/raw/` 的角色 = **镜像内事实上的只读基座数据**，是我们训练与推理的真实数据源
 
 因此我们的**所有自备数据和特征缓存**都存在 `model/` 下：
 
@@ -249,7 +258,25 @@ composite_i = zscore(master_score_i)
 - 单票上限 0.4
 - 允许 `sum(w) < 1`（低置信度日留现金）
 - 允许选股数 < 5
-- 权重保留 4 位小数
+
+**输出格式硬约束**（`portfolio/constraints.py` 里实现，`test.py` 结尾前必跑）：
+
+1. **权重精度与数值容差**（红线 1）：
+   - 先算浮点权重 → 统一 `round(w, 4)` 到 4 位小数
+   - 计算四舍五入后的残差 `δ = target_sum − Σ rounded_w`（`target_sum` 为 `sum(w)` 原值或 gate 决定的上限）
+   - 把残差 `δ` 加到**当前权重最大的那只**股票上（不是加到"最后一只"，因为按 stock_id 排序时最后一只可能恰好权重最小，放大相对误差）
+   - 最终校验：`abs(Σ rounded_w − target_sum) < 1e-9` 且所有 `w ≥ 0`
+   - 目的：避免 `0.3333 × 3 = 0.9999` 或 `0.1667 × 6 = 1.0002` 被线上严格校验拒绝
+
+2. **stock_id 格式**（红线 2）：
+   - 统一**零填充 6 位字符串**（`f"{int_code:06d}"`）
+   - 绝不允许 `6000`、`1`、`000001.SZ`、`600036.SH` 等变体混入
+   - 写 CSV 时显式 `dtype=str`，pandas 默认会把 `000408` 读成 int 导致丢零 —— 必须 `dtype={'stock_id': str}`
+
+3. **CSV 输出**（red line 辅助）：
+   - UTF-8 无 BOM；LF 换行；小数点后 4 位固定（`f"{w:.4f}"`）
+   - 表头严格 `stock_id,weight`
+   - 按 `stock_id` 升序排列（复现确定性）
 
 **Market Regime Gate**（尾部风险开关）：
 - 若 HS300 过去 10 日波动率 > 历史 80% 分位 **且** 过去 5 日指数累计跌幅 > 3%，强制 `sum(w) ≤ 0.7`
@@ -320,6 +347,8 @@ composite_i = zscore(master_score_i)
 ### 7.1 目录结构（严格贴规范）
 
 **挂载标记**：🔒 = docker-internal（烘进镜像）；🔗 = 运行时挂载（由赛事方 compose 提供）
+
+> ⚠️ **镜像内任何放在 `data/` 路径下的文件运行时都不可见**（会被挂载遮盖）。我们所有的自备数据、特征缓存、模型权重都必须在 🔒 路径下。
 
 ```
 app/
@@ -393,11 +422,39 @@ Base PyTorch image                                  ~3.0 GB
 
 **复现验证**：`test/verify_reproduce.sh` —— 清空 model/ 和 output/，完整 train+test，与原 result.csv md5 对比。Day-4 必须过。
 
+### 7.4.1 外部模型/数据合规留痕（红线 3）
+
+在 `readme.md` 和 `model/EXTERNAL_ASSETS.md` 都记录每一个外部资产的以下字段，便于报备邮件与答辩合规审查：
+
+| 字段 | 示例 |
+|---|---|
+| 名称 | `chronos-t5-small` |
+| 类别 | 预训练模型 / 开源数据集 |
+| 来源仓库 | `https://huggingface.co/amazon/chronos-t5-small` |
+| 首次开源日期（早于 2026-04-01） | 2024-02-21 |
+| 下载日期 | 2026-04-23 |
+| 文件名 | `pytorch_model.bin` |
+| md5 | `xxxxxxxx...` |
+| 许可证 | Apache-2.0 |
+| 是否允许再分发 | 是 |
+| 使用位置（代码引用点） | `code/src/models/fm_prior.py:L14` |
+
+**必须留痕的资产清单（v1）**：
+- MASTER SJTU 公开 ckpt（`sjtu_master_csi300.ckpt`）
+- Chronos-T5-small（或启用时的 Moirai-small）
+- 任何 Qlib 官方提供的特征定义（若作为"数据"类报备）
+
+**7-18 前把本表内容以邮件形式报备 `data@tsinghua.edu.cn`**。
+
 ### 7.5 `init.sh` / `train.sh` / `test.sh` 职责
 
 - **init.sh（< 5 min）**：校验 `model/baked/raw/` parquet schema、FM/MASTER 预训练 md5、建立运行时空目录，零网络
 - **train.sh（≤ 8 h）**：featurework（读 `model/baked/raw/` + 可选合并 `data/` mount → 写 `model/cache/features/`）→ warm × 2 → scratch × 2 → CV → finalize（写 `model/ensemble_meta.json`）
-- **test.sh（< 2 min）**：incremental featurework(T)（以 `model/cache/features/` 为基、对 T 日补算）→ MASTER ensemble → FM overlay（若启用）→ composite → allocation → 写 `output/result.csv`
+- **test.sh（< 2 min，红线 4：只推理，不训练）**：
+  - **硬规则**：`test.sh` **只做推理，绝不触发模型重训、不调用 `train.py`、不修改 `model/*.pth`**
+  - 流程：incremental featurework(T)（以 `model/cache/features/` 为基、对 T 日补算）→ MASTER ensemble 推理 → FM overlay（若启用）→ composite → allocation → 写 `output/result.csv`
+  - 首行打印 `[TEST.SH] inference-only mode. No training will be triggered.` 作为明确标记
+  - CI 守卫：`test.py` 入口 `assert not os.environ.get("ENABLE_TRAIN_IN_TEST")`，并在 `trainer.py` 入口做相反 assert（被 test.py 调用链不应出现）
 
 ---
 
@@ -482,7 +539,9 @@ Base PyTorch image                                  ~3.0 GB
 | W1 适逢极端行情 | 中 | 单窗口异常 | Market regime gate + 留现金；W2/W3 有纠偏机会 |
 | 赛事方修改评分规则 | 低 | 架构不适 | 配权策略模块化，切换成本低 |
 | Docker 镜像 > 10GB | 低 | 提交失败 | 预算 6.7GB，余量充足；可 ZSTD 高压 |
-| 权重和/格式违规 | 低 | 0 分 | `constraints.py` 硬校验，`test.py` 最后一步跑 |
+| 权重和/格式违规 | 低 | 0 分 | 见 §4.4 输出格式硬约束（红线 1+2）：round 4 位 + 残差回填最大权重 + stock_id 零填充 6 位；`constraints.py` 校验；`test.py` 结尾前必跑 |
+| test.sh 误触发训练或超时 | 低 | 违规 | 见 §7.5 红线 4：`test.sh` 纯推理，代码入口 assert 守卫 |
+| 外部模型/数据未在 2026-04-01 前开源或未报备 md5 | 低 | 资格风险 | 见 §7.4.1：`model/EXTERNAL_ASSETS.md` 维护表，7-18 前邮件报备 |
 
 ---
 
