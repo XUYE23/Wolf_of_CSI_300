@@ -96,12 +96,13 @@ label_{i,T} = (open_{i, T+5_calendar, holiday-forward-fill}
 
 ### 3.2 历史窗口
 
-| 集合 | 起止 | 用途 |
+| 集合 | 起止（T 日口径，取有 label 的样本）| 用途 |
 |---|---|---|
-| 数据抓取 | 2018-01-01 ~ 2026-04-24 | 60 日 warm-up |
-| 有效训练 | 2020-04-01 ~ 2026-02-27 | 主训练 |
-| 滚动 CV val | 2025-12 ~ 2026-04-03 | 5-fold（详见 6.1）|
-| 最终重训 | 2020-04-01 ~ 2026-04-24 | 提交前用 CV 选定的超参重训 |
+| 数据抓取（价格） | 2018-01-01 ~ 2026-04-24 | 60 日 warm-up + label 所需的 T+5 未来价 |
+| 有效训练样本（T 日）| 2020-04-01 ~ 2026-02-27 | 主训练。val 月之前，用于多折训练 |
+| 滚动 CV val（T 日）| 2025-12 ~ 2026-04-03 | 5-fold（详见 §5.1）|
+| 最终重训（T 日）| 2020-04-01 ~ 2026-04-17 | 提交前用 CV 选定超参重训；T 日上界 = 04-17 因为 T+5 label 需 04-24 开盘价（我们最后一个可观测日）|
+| 推理目标（无 label）| T = 2026-04-24 | 真实预测目标，用于生成 result.csv |
 
 ### 3.3 特征族（总计 ≈ 228 维）
 
@@ -137,11 +138,17 @@ label_{i,T} = (open_{i, T+5_calendar, holiday-forward-fill}
 3. 所有截面统计量只用当日及之前数据
 4. train/val 时间切分，严格 val > train 最大日期，不做 shuffle split
 
-### 3.7 特征存储
+### 3.7 特征存储（注意挂载边界）
+
+**挂载边界**（关键约束，来自赛事规范）：
+- `data/`、`output/`、`temp/` 是赛事方通过 `docker-compose.yml` 挂载的目录，**镜像内放的东西会被 mount 遮盖**
+- `code/`、`model/` 是 docker-internal，镜像内烘进的文件在运行时可见
+
+因此我们的**所有自备数据和特征缓存**都存在 `model/` 下：
 
 ```
-data/cache/
-├── raw/
+model/
+├── baked/raw/                           # 我们抓取、烘进镜像
 │   ├── ohlcv_2018_2026.parquet
 │   ├── tradestatus_isst_2018_2026.parquet
 │   ├── financials_quarterly.parquet
@@ -149,7 +156,7 @@ data/cache/
 │   ├── hs300_constituents_history.parquet
 │   ├── northbound_hsgt.parquet
 │   └── macro.parquet
-└── features/
+└── cache/features/                      # 预计算，烘进镜像加速 train.sh
     ├── alpha158.parquet
     ├── tech28.parquet
     ├── fundamentals_minimal.parquet
@@ -157,6 +164,11 @@ data/cache/
     ├── market_state.parquet
     └── labels.parquet
 ```
+
+**运行时 `data/` 的处理**：赛事方可能在 `data/` 挂载 `train.csv` / `test.csv`。`featurework.py` 的策略：
+1. 若挂载 `data/` 中存在 `train.csv` 或 `stock_data.csv` → 视为"赛事方补充的新行情"，**与 `model/baked/raw/` 做合并**（以 `日期+股票代码` 为键，赛事方数据优先覆盖）
+2. 始终以 `model/baked/raw/` 作为基础数据，`data/` 作为增量输入
+3. 若 `data/` 为空或不含行情，完全走 `model/baked/raw/`（W1 场景）
 
 格式：pyarrow + ZSTD + partition by year，合计 < 3 GB。
 
@@ -307,51 +319,58 @@ composite_i = zscore(master_score_i)
 
 ### 7.1 目录结构（严格贴规范）
 
+**挂载标记**：🔒 = docker-internal（烘进镜像）；🔗 = 运行时挂载（由赛事方 compose 提供）
+
 ```
 app/
-├── code/src/
-│   ├── featurework.py              # 必选：特征工程入口
-│   ├── train.py                    # 必选：训练入口
-│   ├── test.py                     # 必选：推理入口
+├── code/src/                            # 🔒
+│   ├── featurework.py                   # 必选：特征工程入口
+│   ├── train.py                         # 必选：训练入口
+│   ├── test.py                          # 必选：推理入口
 │   ├── config/{default.yaml, seeds.yaml}
 │   ├── data/{sources.py, universe.py, features.py}
 │   ├── models/{master.py, fm_prior.py, ensemble.py}
 │   ├── portfolio/{optimizer.py, constraints.py}
 │   ├── training/{loss.py, cv.py, trainer.py}
 │   └── utils/{reproducibility.py, logging.py}
-├── data/
-│   ├── raw/             # 原始 parquet
-│   └── cache/           # 特征 parquet
-├── model/
-│   ├── master_pretrained/sjtu_ckpt.pth
-│   ├── master_warm/{seed_0, seed_1}/
-│   ├── master_scratch/{seed_0, seed_1}/
-│   ├── fm_prior/chronos_t5_small/
-│   └── ensemble_meta.json
-├── output/result.csv
-├── temp/
-├── init.sh
-├── train.sh
-├── test.sh
-├── Dockerfile
-└── readme.md
+├── data/                                # 🔗 赛事方挂载（镜像内放的东西会被遮盖）
+│   ├── train.csv                        # 赛事方可能提供（或为空）
+│   └── test.csv                         # 赛事方可能提供（或为空）
+├── model/                               # 🔒 docker-internal
+│   ├── baked/raw/*.parquet              # 我们自备的原始数据（烘进镜像）
+│   ├── cache/features/*.parquet         # 我们预计算的特征（烘进镜像，加速训练）
+│   ├── master_pretrained/sjtu_ckpt.pth  # SJTU 公开 ckpt（md5 报备）
+│   ├── master_warm/{seed_0, seed_1}/    # 训练产出
+│   ├── master_scratch/{seed_0, seed_1}/ # 训练产出
+│   ├── fm_prior/chronos_t5_small/       # Chronos 权重（md5 报备）
+│   └── ensemble_meta.json               # CV 后固化的集成配置
+├── output/                              # 🔗 赛事方挂载
+│   └── result.csv
+├── temp/                                # 🔗 赛事方挂载（中间结果）
+├── init.sh                              # 🔒
+├── train.sh                             # 🔒
+├── test.sh                              # 🔒
+├── Dockerfile                           # 🔒
+└── readme.md                            # 🔒
 ```
 
 ### 7.2 Docker 分层（加速三次提交迭代）
 
 ```
-Layer 1: apt 依赖                               ~50 MB
-Layer 2: pip wheels（离线）                     ~1.5 GB
-Layer 3: FM 权重                                ~200 MB
-Layer 4: MASTER 预训练                          ~50 MB
-Layer 5: data/raw/ + data/cache/features/       ~1.7 GB
-Layer 6: code/                                  ~2 MB
-Base PyTorch image                              ~3.0 GB
+Layer 1: apt 依赖                                   ~50 MB
+Layer 2: pip wheels（离线）                          ~1.5 GB
+Layer 3: model/fm_prior/                            ~200 MB
+Layer 4: model/master_pretrained/                   ~50 MB
+Layer 5: model/baked/raw/ + model/cache/features/   ~1.7 GB
+Layer 6: code/                                      ~2 MB
+Base PyTorch image                                  ~3.0 GB
 ———————————————————————————————————————————————————————
-合计                                            ≈ 6.5-6.7 GB（10 GB 上限下留 3 GB 余量）
+合计                                                ≈ 6.5-6.7 GB（10 GB 上限留 3 GB 余量）
 ```
 
-**W1 策略**：`data/cache/features/` 进镜像（用训练加速 + 复现稳定性换 1.2GB 空间）。后续若逼近体积上限再移出。
+**W1 策略**：`model/cache/features/` 进镜像（用训练加速 + 复现稳定性换 1.2GB 空间）。后续若逼近体积上限再移出。
+
+**注意**：所有"数据"层都放在 `model/` 下（不是 `data/`），因为 `data/` 是运行时挂载点，镜像里的同路径内容会被遮盖。
 
 ### 7.3 复现与训练/推理缓存边界
 
@@ -376,9 +395,9 @@ Base PyTorch image                              ~3.0 GB
 
 ### 7.5 `init.sh` / `train.sh` / `test.sh` 职责
 
-- **init.sh（< 5 min）**：校验 raw parquet schema、FM/MASTER 预训练 md5、建立空目录，零网络
-- **train.sh（≤ 8 h）**：featurework → warm × 2 → scratch × 2 → CV → finalize（写 ensemble_meta.json）
-- **test.sh（< 2 min）**：incremental featurework(T) → MASTER ensemble → FM overlay（若启用）→ composite → allocation → result.csv
+- **init.sh（< 5 min）**：校验 `model/baked/raw/` parquet schema、FM/MASTER 预训练 md5、建立运行时空目录，零网络
+- **train.sh（≤ 8 h）**：featurework（读 `model/baked/raw/` + 可选合并 `data/` mount → 写 `model/cache/features/`）→ warm × 2 → scratch × 2 → CV → finalize（写 `model/ensemble_meta.json`）
+- **test.sh（< 2 min）**：incremental featurework(T)（以 `model/cache/features/` 为基、对 T 日补算）→ MASTER ensemble → FM overlay（若启用）→ composite → allocation → 写 `output/result.csv`
 
 ---
 
@@ -387,8 +406,8 @@ Base PyTorch image                              ~3.0 GB
 | 日 · 半日 | 动作 | 产出 | 门禁 |
 |---|---|---|---|
 | D1 · 4/22 晚 | 仓库骨架 + 依赖 + .gitignore | 目录结构 + `pyproject.toml` | |
-| D1 · 4/23 上 | `data/sources.py` + `universe.py` + raw parquet 落盘 | `data/raw/*.parquet` | |
-| D1 · 4/23 下 | `features.py` 实现 A/B/D/E + C_min 并行 | `data/cache/features/*.parquet` | |
+| D1 · 4/23 上 | `data/sources.py` + `universe.py` + raw parquet 落盘 | `model/baked/raw/*.parquet` | |
+| D1 · 4/23 下 | `features.py` 实现 A/B/D/E + C_min 并行 | `model/cache/features/*.parquet` | |
 | D1 · 4/23 晚 | **FM smoke test** | smoke_test.log | **⚑ Gate A**（详见 §9）|
 | D2 · 4/24 上 | MASTER-warm 单 seed 首训（A100）| `warm/seed_0/best.pth` | |
 | D2 · 4/24 下 | MASTER-scratch 单 seed 首训（A100）+ 对比 | `scratch/seed_0/best.pth` | |
