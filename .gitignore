@@ -1,0 +1,45 @@
+# Claude Code local state
+.claude/
+
+# Baseline repo (cloned for reference, not our code)
+repo_THU_BDC2026/
+
+# Competition PDFs (binary reference, not source)
+*.pdf
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Data and model artifacts (too large for git)
+data/raw/
+data/cache/
+model/master_warm/
+model/master_scratch/
+model/master_pretrained/
+model/fm_prior/
+output/
+temp/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# Logs
+*.log
+wandb/
+tensorboard/

@@ -1,0 +1,501 @@
+# 2026 大数据挑战赛（BDC2026）CSI300 周度选股 · 设计文档
+
+- **日期**：2026-04-22
+- **赛题**：基于沪深 300 成分股历史数据，预测未来一周（T+1 开盘买入 → T+5 开盘卖出）收益最高的股票组合，至多 5 只，权重和 ≤ 1
+- **团队**：徐烨 + Claude（协同设计 + 实现）
+- **目标定位**：创新博高位（兼顾答辩叙事）+ 稳定超过官方 baseline
+- **交付节奏**：三次提交（W1=2026-04-26 / W2≈2026-05-28 / W3≈2026-06-26），情景乙（每窗口可重新提交）
+
+---
+
+## 1. 任务定义
+
+### 1.1 评估机制（赛事方官告）
+
+| 窗口 | 预测期 | 评分口径 |
+|---|---|---|
+| W1 | 2026-04-27 ~ 2026-05-01 | 由于 5-1 休市，评委按"5-1 开盘价 = 4-30 开盘价"计算（等效 3 交易日持有）|
+| W2 | 2026-06-01 ~ 2026-06-05 | 正常 4 交易日持有 |
+| W3 | 2026-06-29 ~ 2026-07-03 | 正常 4 交易日持有 |
+
+最终排名使用三窗口收益聚合（具体聚合口径以赛事方公告为准；我们的架构对"平均 / 和 / 几何平均"均鲁棒）。
+
+### 1.2 Label 定义（对齐评分脚本）
+
+```
+label_{i,T} = (open_{i, T+5_calendar, holiday-forward-fill}
+             − open_{i, T+1_calendar, holiday-forward-fill})
+            / open_{i, T+1_calendar, holiday-forward-fill}
+```
+
+- **假期向前填充**：若 T+k 日无交易（节假日/周末），使用该日期之前最近一个交易日的 open。这与评委方"5-1 open = 4-30 open"处理一致。
+- **同时修掉 baseline 的 "未来 5 日必须连续自然日" bug**：训练分布自动覆盖跨假期场景，与真实评估周同构。
+- **训练起点**：2020-01-02（2020-04 起为有效训练样本）。选此起点是为覆盖 2020 疫情 / 2021 抱团 / 2022 下跌 / 2023-24 震荡 / 2025-26 近期共 5 种市场状态。
+
+### 1.3 关键日期（W1 视角）
+
+| 标记 | 日期 |
+|---|---|
+| T 日（最后可观测收盘） | 2026-04-24（周五）|
+| 交付截止 | 2026-04-26（周日）|
+| T+1 买入 | 2026-04-27（周一）|
+| T+5 卖出（实际 = 4-30）| 2026-05-01 ≡ 2026-04-30 open |
+
+---
+
+## 2. 顶层架构：Coverage → Precision → Allocation 漏斗
+
+```
+                [离线数据抓取 + parquet 缓存]
+                           │
+        ┌──────────────────┼────────────────────┐
+        ▼                  ▼                    ▼
+     量价日线       历史成分+行业        宏观/市场/北向
+  (baostock/akshare)  (akshare csindex)  (akshare+baostock)
+        └──────────────────┬────────────────────┘
+                           ▼
+                  [feature store: parquet]
+                           ▼
+              ┌────────────┴────────────┐
+              ▼                         ▼
+    [Stage A · Coverage]       [仅 Day-1 Gate A 通过时]
+     MASTER ensemble              Chronos-small FM
+     对 ~250 只打分 → Top-30       不进训练，仅推理
+              │                         │
+              └────────────┬────────────┘
+                           ▼
+               [Stage B · Precision]
+           composite_i = z(master) + γμ·z(μ_fm) − γσ·z(σ_fm)
+                           ▼
+               [Stage C · Allocation]
+         Uncertainty-aware Softmax（S2）
+         + 单票上限 0.4 + 可留现金 + 市场 regime gate
+                           ▼
+                     [result.csv]
+```
+
+**漏斗设计的答辩价值**：对"高潜力股票"高精度预测 + 重排，对尾部股票不浪费模型容量；同时保留 top-30 软截断而非硬过滤，避免 stage-1 误排除真实获胜者。
+
+---
+
+## 3. 数据层
+
+### 3.1 股票池（universe）
+
+对每个预测日 `d`，候选 = "d 日最近一次发布的 CSI300 成分股"经以下过滤：
+
+| 过滤条件 | 来源 |
+|---|---|
+| `tradestatus == 1`（d 日正常交易）| baostock `query_history_k_data_plus`，显式请求 `tradestatus` |
+| `isST == 0` | baostock `isST` |
+| 最近 5 日平均换手率 > 0 | 自算 |
+| T+1 日正常交易 | 同上 |
+| 上市满 60 交易日 | 自算 |
+
+**与 baseline 差异**：baseline 用当前 `hs300_stock_list.csv` 快照套所有历史日期，带幸存者偏差；我们用 AKShare `index_stock_cons_weight_csindex` 的历史发布版本对齐。
+
+### 3.2 历史窗口
+
+| 集合 | 起止 | 用途 |
+|---|---|---|
+| 数据抓取 | 2018-01-01 ~ 2026-04-24 | 60 日 warm-up |
+| 有效训练 | 2020-04-01 ~ 2026-02-27 | 主训练 |
+| 滚动 CV val | 2025-12 ~ 2026-04-03 | 5-fold（详见 6.1）|
+| 最终重训 | 2020-04-01 ~ 2026-04-24 | 提交前用 CV 选定的超参重训 |
+
+### 3.3 特征族（总计 ≈ 228 维）
+
+| 族 | 维度 | 说明 | 来源 |
+|---|---|---|---|
+| A · Qlib Alpha158 | 158 | K 线形态、动量、均线、波动、回归、极值、分位、排名、RSV、极值位置、量价相关、涨跌天数、涨跌贡献、量均/量波、加权量价、量变贡献 | `pyqlib.contrib.data.handler.Alpha158DL` 离线重写 |
+| B · 扩展技术指标 | 28 | SMA/EMA/RSI/MACD/OBV/KDJ/BOLL/ATR/波动率/价差（复用 baseline `utils.py` 口径，独立实现）| 自算 |
+| C_min · 基本面极简 | 4 | PE、PB、ROE、营收同比（可拔插模块 `fundamentals_minimal`，Day 2 消融无增益则整族关闭）| baostock 季频 + forward fill by publish_date |
+| D · 市场/风格因子 | ~20 | 行业嵌入（8 维）、市值分位、换手率分位、beta_60、beta_252、Barra 近似（size / momentum / volatility / liquidity / value 自算 5 个）| akshare 行业 + 自算 |
+| E · 宏观/指数状态 | ~10 | HS300/CSI500/SSE50 当日涨跌、过去 20 日指数动量、Shibor-3M、10Y 国债、中美利差、北向资金近 5 日净流入、市场波动近似 | akshare macro + hsgt |
+
+**MASTER 输入切分**：E 族作为 MASTER 的 `market info` 向量用于 gating，A+B+C_min+D 作为 `stock features`。
+
+### 3.4 标签与截面归一化
+
+- 单股 label 按 §1.2 公式计算
+- 截面 label（供 ranking loss）：对每个日期 d，对当日候选集的 label 做 **rank 归一化到 [-1, +1]**
+- 连续特征每日截面 winsorize 到 [1%, 99%]，然后每日截面 z-score
+
+### 3.5 缺失值与异常值（训练=推理同口径，消掉 baseline bug）
+
+| 情形 | 处理 |
+|---|---|
+| OHLCV 停牌 | 用前一交易日 close 填 open/high/low/close，volume=0；但该行不作训练样本 |
+| 计算特征 inf | `replace(±inf, nan)` |
+| 特征 nan | 按该股票最近 5 日该特征中位数填；仍 nan 则丢弃样本（训练）|
+| **推理时** 特征 nan | **同训练**（中位数填，**不用 0 填**）|
+
+### 3.6 数据泄漏守则
+
+1. 季频财务用 `publish_date` 而非 `report_date` forward fill
+2. CSI300 成分历史按发布日对齐
+3. 所有截面统计量只用当日及之前数据
+4. train/val 时间切分，严格 val > train 最大日期，不做 shuffle split
+
+### 3.7 特征存储
+
+```
+data/cache/
+├── raw/
+│   ├── ohlcv_2018_2026.parquet
+│   ├── tradestatus_isst_2018_2026.parquet
+│   ├── financials_quarterly.parquet
+│   ├── industry_mapping.parquet
+│   ├── hs300_constituents_history.parquet
+│   ├── northbound_hsgt.parquet
+│   └── macro.parquet
+└── features/
+    ├── alpha158.parquet
+    ├── tech28.parquet
+    ├── fundamentals_minimal.parquet
+    ├── style.parquet
+    ├── market_state.parquet
+    └── labels.parquet
+```
+
+格式：pyarrow + ZSTD + partition by year，合计 < 3 GB。
+
+---
+
+## 4. 模型层
+
+### 4.1 Stage A · MASTER 主干
+
+**结构**（复用 SJTU-DMTai/MASTER）：
+
+| 模块 | 维度/超参 | 作用 |
+|---|---|---|
+| FeatureEmbed | `d_feat → d_model=256` | 特征线性投影 |
+| IntraStockTransformer | `n_heads=4, layers=2` | 单股 60 日时序 attention |
+| TemporalAggregation | attention pooling | 压缩时序维 |
+| MarketGuidedGating | `σ(W·[h; m])`，m = E 族 | MASTER 创新点：市场状态调制 |
+| InterStockAttention | `n_heads=4, layers=1` | 截面内股票相互 attention |
+| RankingHead | `d_model → 1` | 排序分 |
+
+参数量 ≈ 5-8M，单日截面（≤300 × 60）在 4060 上 FP32 < 3GB。
+
+**两变体（每变体 2 种子）**：
+
+| 变体 | 输入 | 初始化 | 学习率 |
+|---|---|---|---|
+| MASTER-warm | **严格 158 Qlib + 63 market info**（与 SJTU ckpt 同构）| 加载 `sjtu_master_csi300.ckpt`，fine-tune 全层 | backbone 3e-5 / head+gating 1e-4 |
+| MASTER-scratch | **全量 ~228 维**（A+B+C_min+D + E 作 market info）| He-init | 统一 1e-3 cosine |
+
+**为什么 warm 输入严格卡 158+63**：SJTU ckpt 是这个口径训的；混输入必须重训输入嵌入，等于半 warm-start，不如做 clean A/B：warm 吃预训练红利但特征少；scratch 从零但特征丰富。CV 决定谁留/谁混。
+
+### 4.2 损失（两变体共用）
+
+```
+L = L_listwise + α · L_pairwise_top + β · L_IC
+```
+
+- `L_listwise`：MASTER 原 ListMLE（按 label 排序的似然）
+- `L_pairwise_top`：真实前 5 vs 其他的 pairwise margin loss
+- `L_IC`：-1 × 批次内 Pearson(pred, label)
+- 默认 `α=0.5, β=0.3`（Day 2 消融细调）
+
+### 4.3 Stage B · FM Secondary Reranker / Uncertainty Overlay
+
+**核心设计原则**：FM 仅在推理阶段参与，作为 **verifiable prior**，而非 end-to-end predictor 的一部分。
+
+- **训练**：MASTER 完全不依赖 FM。Day-1 Gate A 失败 → fallback 零成本。
+- **推理**：对 Stage A 输出的 top-30 候选，每只股票：
+  - 输入：过去 60 日对数收益序列
+  - 模型：Chronos-T5-small（47M，首发 2024-02-21，Apache-2.0，md5 报备）
+  - 采样 100 条 horizon=4 的预测分布
+  - 提取：`μ_fm`（均值累计收益）、`σ_fm`（标准差）、`p_pos`（P(R>0)）、`sharpe_fm = μ/σ`
+- **推理时间**：30 只 × 60 上下文 × 4 步 × 4060 FP16 ≈ 30 秒
+
+**Moirai-small 备选**：若 Chronos smoke test 贴近临界值，Moirai 作为多变量升级（可同时输入股价 + 指数 + 换手率）。
+
+### 4.4 Stage C · Uncertainty-aware Allocation
+
+**综合得分**：
+
+```
+composite_i = zscore(master_score_i)
+            + γ_μ · zscore(μ_fm_i)        # Gate A 通过时
+            - γ_σ · zscore(σ_fm_i)
+```
+
+默认 `γ_μ = 0.3, γ_σ = 0.2`（CV grid search 调优）；Gate A 失败时 `γ_μ = γ_σ = 0`。
+
+**配权策略**（v1 实现 S1 + S2，默认主跑 S2）：
+
+| 策略 | 公式 | 备注 |
+|---|---|---|
+| S1 · Top-K 等权 | 前 5 各 0.2 | 保底 |
+| **S2 · Composite-softmax（默认）** | 前 5，`w_i = softmax(T·composite_i)`，T=3 | 向高分倾斜 + 分散 |
+| S3 · Mean-Variance-Lite（可选） | `max Σw·c − λw'Σw`，Σ 用 60 日日收益协方差 | Day 3 有时间再加 |
+
+**安全约束**（全策略共用）：
+- 单票上限 0.4
+- 允许 `sum(w) < 1`（低置信度日留现金）
+- 允许选股数 < 5
+- 权重保留 4 位小数
+
+**Market Regime Gate**（尾部风险开关）：
+- 若 HS300 过去 10 日波动率 > 历史 80% 分位 **且** 过去 5 日指数累计跌幅 > 3%，强制 `sum(w) ≤ 0.7`
+- W1 推理时对 2026-04-24 的实际指数状态评估是否触发
+
+---
+
+## 5. 集成与 CV 策略
+
+### 5.1 滚动时间 CV（5 fold）
+
+| Fold | train | val |
+|---|---|---|
+| 1 | 2020-04 ~ 2025-11 | 2025-12 |
+| 2 | 2020-04 ~ 2025-12 | 2026-01 |
+| 3 | 2020-04 ~ 2026-01 | 2026-02 |
+| 4 | 2020-04 ~ 2026-02 | 2026-03 |
+| 5 | 2020-04 ~ 2026-03 | 2026-04（至 04-03）|
+
+每个 val 月内模拟 4 个"T 日"（每周一次）→ 共 **20 个 mock portfolio**。
+
+### 5.2 最终集成决策（rank-avg，不做 stacking）
+
+| CV 结果 | 最终提交 |
+|---|---|
+| warm 显著更好 | MASTER-warm 2 seeds avg |
+| scratch 显著更好 | MASTER-scratch 2 seeds avg |
+| 不相上下 | rank-avg 4 模型（2 warm + 2 scratch）|
+
+配权策略 S1/S2 按 CV 决定，默认 S2。
+
+**不做 stacking 的理由**：20 个 fold-point 对 meta-learner 严重不足；rank-avg 更稳、更可答辩。
+
+---
+
+## 6. 算力预算
+
+### 6.1 `train.sh`（4060 8GB，≤ 8h 硬约束）
+
+| Stage | 时间 |
+|---|---|
+| featurework | ~30 min |
+| MASTER-warm × 2 seeds × 30 ep | ~2 h |
+| MASTER-scratch × 2 seeds × 40 ep | ~2.5 h |
+| 5-fold CV | ~30 min |
+| finalize + 最终重训 | ~1 h |
+| buffer | ~1.5 h |
+| **合计** | **≈ 7.5 h** ✓ |
+
+### 6.2 `test.sh`（≤ 5 分钟硬约束）
+
+| 步骤 | 时间 |
+|---|---|
+| incremental featurework | ~10 s |
+| MASTER ensemble 推理 | ~30 s |
+| Chronos FM × 30 | ~30 s |
+| Allocation | < 5 s |
+| **合计** | **< 2 min** ✓ |
+
+### 6.3 种子策略
+
+**全程 2 种子**（开发与交付同口径）。A100 只用来加速开发迭代，不用于额外种子扩充。
+
+---
+
+## 7. 交付 · Docker · 复现
+
+### 7.1 目录结构（严格贴规范）
+
+```
+app/
+├── code/src/
+│   ├── featurework.py              # 必选：特征工程入口
+│   ├── train.py                    # 必选：训练入口
+│   ├── test.py                     # 必选：推理入口
+│   ├── config/{default.yaml, seeds.yaml}
+│   ├── data/{sources.py, universe.py, features.py}
+│   ├── models/{master.py, fm_prior.py, ensemble.py}
+│   ├── portfolio/{optimizer.py, constraints.py}
+│   ├── training/{loss.py, cv.py, trainer.py}
+│   └── utils/{reproducibility.py, logging.py}
+├── data/
+│   ├── raw/             # 原始 parquet
+│   └── cache/           # 特征 parquet
+├── model/
+│   ├── master_pretrained/sjtu_ckpt.pth
+│   ├── master_warm/{seed_0, seed_1}/
+│   ├── master_scratch/{seed_0, seed_1}/
+│   ├── fm_prior/chronos_t5_small/
+│   └── ensemble_meta.json
+├── output/result.csv
+├── temp/
+├── init.sh
+├── train.sh
+├── test.sh
+├── Dockerfile
+└── readme.md
+```
+
+### 7.2 Docker 分层（加速三次提交迭代）
+
+```
+Layer 1: apt 依赖                               ~50 MB
+Layer 2: pip wheels（离线）                     ~1.5 GB
+Layer 3: FM 权重                                ~200 MB
+Layer 4: MASTER 预训练                          ~50 MB
+Layer 5: data/raw/ + data/cache/features/       ~1.7 GB
+Layer 6: code/                                  ~2 MB
+Base PyTorch image                              ~3.0 GB
+———————————————————————————————————————————————————————
+合计                                            ≈ 6.5-6.7 GB（10 GB 上限下留 3 GB 余量）
+```
+
+**W1 策略**：`data/cache/features/` 进镜像（用训练加速 + 复现稳定性换 1.2GB 空间）。后续若逼近体积上限再移出。
+
+### 7.3 复现与训练/推理缓存边界
+
+- **训练依赖 full feature cache**（放镜像内）
+- **推理依赖 incremental featurework**（对 T 日现算）+ optional full cache
+- 理由：赛事方会替换 `data/` 下测试数据 → `test.sh` 必须能现算新日特征；full cache 仅作训练加速 + 官方验证复现加速
+
+### 7.4 复现性硬约束
+
+| 环节 | 措施 |
+|---|---|
+| 种子 | Python/numpy/torch/cuda 全设 `seed=42+variant_id+seed_id` |
+| cuDNN | `deterministic=True, benchmark=False` |
+| 确定性算子 | `torch.use_deterministic_algorithms(True)` |
+| DataLoader | `num_workers=2`，显式 `worker_init_fn` |
+| 特征计算 | 全向量化，零随机 |
+| FM 采样 | `num_samples=100` 固定，采样前 `torch.manual_seed` |
+| 输出 | parquet 无时间戳；CSV 按 stock_id asc 排序 |
+| 构建 | `--platform linux/amd64`，pin 所有版本 |
+
+**复现验证**：`test/verify_reproduce.sh` —— 清空 model/ 和 output/，完整 train+test，与原 result.csv md5 对比。Day-4 必须过。
+
+### 7.5 `init.sh` / `train.sh` / `test.sh` 职责
+
+- **init.sh（< 5 min）**：校验 raw parquet schema、FM/MASTER 预训练 md5、建立空目录，零网络
+- **train.sh（≤ 8 h）**：featurework → warm × 2 → scratch × 2 → CV → finalize（写 ensemble_meta.json）
+- **test.sh（< 2 min）**：incremental featurework(T) → MASTER ensemble → FM overlay（若启用）→ composite → allocation → result.csv
+
+---
+
+## 8. 时间表（4 天）
+
+| 日 · 半日 | 动作 | 产出 | 门禁 |
+|---|---|---|---|
+| D1 · 4/22 晚 | 仓库骨架 + 依赖 + .gitignore | 目录结构 + `pyproject.toml` | |
+| D1 · 4/23 上 | `data/sources.py` + `universe.py` + raw parquet 落盘 | `data/raw/*.parquet` | |
+| D1 · 4/23 下 | `features.py` 实现 A/B/D/E + C_min 并行 | `data/cache/features/*.parquet` | |
+| D1 · 4/23 晚 | **FM smoke test** | smoke_test.log | **⚑ Gate A**（详见 §9）|
+| D2 · 4/24 上 | MASTER-warm 单 seed 首训（A100）| `warm/seed_0/best.pth` | |
+| D2 · 4/24 下 | MASTER-scratch 单 seed 首训（A100）+ 对比 | `scratch/seed_0/best.pth` | |
+| D2 · 4/24 晚 | 两变体 × 两 seeds 完整训练 + IC 曲线 | 4 ckpts | |
+| D3 · 4/25 上 | 5-fold CV + S1/S2 对比 + C_min 消融 | `cv_results.json` | |
+| D3 · 4/25 下 | 选 ensemble + allocation；市场 gate 参数定 | `ensemble_meta.json` | **⚑ Gate B**（详见 §9）|
+| D3 · 4/25 晚 | 4060 本地 `train.sh` 全流程实测 ≤ 8h | 时序 log | |
+| D4 · 4/26 上 | 对 T=2026-04-24 真实数据出预测 + 复现 md5 自检 | `result.csv` | |
+| D4 · 4/26 下 | Docker 镜像构建；`docker-compose up` 模拟；readme 成稿 | `bdc2026.tar` | |
+| D4 · 4/26 晚 | 最终交付 + `W1_postmortem.md` 模板 | 提交 | |
+
+---
+
+## 9. 决策门（Gate A / Gate B）
+
+### 9.1 Gate A · FM Smoke Test（D1 4/23 晚）
+
+**取 2026-03 的 4 个模拟 T 日，对每个 T 日**：
+1. 用一个粗训的 MASTER-warm 单 seed 选 top-30
+2. 对 30 × 4 = 120 个 (股票, T 日) 对，计算 Chronos 的 `sharpe_fm`、`μ_fm`、`p_pos`
+3. 与真实 4 日收益（假期前向填充口径）计算 rank-IC
+
+**决策规则**（两级阈值 + 稳定性）：
+
+| 条件 | 结论 |
+|---|---|
+| 强通过 | 平均 rank-IC(`sharpe_fm`) > 0.03 |
+| 弱通过 | 平均 rank-IC ∈ (0.01, 0.03] **且** 4 个 T 日中 **至少 3 个** rank-IC 为正 |
+| 失败 | 平均 rank-IC ≤ 0.01 **或** 符号在 4 个 T 日中不稳定 |
+
+**多指标补强**：
+- 主判据：`sharpe_fm`
+- 若主判据临界（在弱通过边缘），检查 `μ_fm` 和 `p_pos` 是否显著为正（> 0.02 IC）。任一稳定为正 → 保留 FM 进入 Day 2 小规模验证
+- 若最终无法通过 → **切路线 A**：关闭 FM 分支，Day 2/3 剩余时间投入强化 MASTER-scratch 的特征工程与消融
+
+### 9.2 Gate B · CV 交付性（D3 4/25 下午）
+
+**放弃硬数字单指标**（避免同口径混淆 + 单指标方差过大）。采用**分层决策规则**：
+
+| 层级 | 条件 | 结论 |
+|---|---|---|
+| 优 | CV 平均收益率 **明显高于** baseline 样例分（0.0252），**且** Sharpe / 胜率同步更好 | 保留当前 ensemble + allocation，直接交付 |
+| 可交付 | CV 平均收益率 ≥ baseline 样例分 × 1.1（≈ 0.028），**或** 收益相近但 Sharpe 更优 | 进入最终交付 |
+| 需保守回退 | CV 收益率 < baseline 样例分，**或** 对 allocation / seeds 极不稳定 | 回退更简单组合（warm-only / S1 等权）|
+
+**核心原则**：鲁棒 > 峰值。三窗口评估下，保 1.1x baseline 且 Sharpe 更稳 > 冒险搏 2x baseline 但高方差。
+
+---
+
+## 10. 三窗口迭代策略
+
+| 窗口 | 预测期 | 提交截止 | 策略要点 |
+|---|---|---|---|
+| W1 | 4-27 ~ 5-01 | 4-26 | 本文档对应的 v1 完整交付（2020-04 ~ 2026-04-24 训练）|
+| W2 | 6-01 ~ 6-05 | ~5-28 | 训练数据延至 5-28；对比 W1 实盘 vs CV：FM 有效则稳固，FM 无效则试 Moirai 或整族关闭；W1 异常低 → 激进改特征 / 换 allocation |
+| W3 | 6-29 ~ 7-03 | ~6-26 | 沉淀答辩用 paper-like 数据；W2 学到的模块化改进固化 |
+
+**关键做法**：W1 提交时保留 `ensemble_meta.json` 和 CV 结果，每次窗口后写 `postmortem.md` 对比实盘 vs CV，作为下次迭代依据。
+
+---
+
+## 11. 风险矩阵
+
+| 风险 | 概率 | 影响 | 缓解 |
+|---|---|---|---|
+| baostock/akshare 接口限流或失效 | 中 | 数据缺口 | 三源冗余（baostock + akshare + tushare 只读），抓完立即 parquet 落盘 |
+| warm-start ckpt 输入维度不匹配 | 中 | warm 路径失效 | 严格卡 warm 输入 = 158 Qlib + 63 market |
+| 4060 训练超 8h | 中 | 违反硬规范 | A100 预跑测时间；`max_epochs` 自适应降档 |
+| FM smoke test 失败 | 中 | 失创新点 | Gate A 已定义；fallback 强化 MASTER-scratch |
+| cuDNN 非确定导致复现不一致 | 低 | 取消资格 | deterministic + 固定种子 + md5 自检 |
+| 基本面 publish_date 对齐错误 | 中 | CV 虚高、实盘崩 | publish_date forward fill；单元测试覆盖 |
+| W1 适逢极端行情 | 中 | 单窗口异常 | Market regime gate + 留现金；W2/W3 有纠偏机会 |
+| 赛事方修改评分规则 | 低 | 架构不适 | 配权策略模块化，切换成本低 |
+| Docker 镜像 > 10GB | 低 | 提交失败 | 预算 6.7GB，余量充足；可 ZSTD 高压 |
+| 权重和/格式违规 | 低 | 0 分 | `constraints.py` 硬校验，`test.py` 最后一步跑 |
+
+---
+
+## 12. 答辩叙事（6 点骨架，readme.md 与 PPT 共用）
+
+1. **问题重新定义**：单周评估高方差 → 三窗口平均 → 我们显式为"鲁棒胜峰值"设计
+2. **先修正任务口径，再优化模型**（⭐ 金句）
+   - 历史成分股修正幸存者偏差
+   - `tradestatus` / `isST` 修正不可交易样本
+   - 交易日 + 假期前向填充修正自然日错位（完全对齐评委口径）
+   - `publish_date` 修正财报数据泄漏
+3. **主干模型**：MASTER（AAAI'24，为 CSI300 定制）作为 Coverage ranker 选 top-30
+4. **先验重排**：**Chronos 作为 verifiable prior，不是 end-to-end predictor**（⭐ 设计智慧）
+   - 仅推理阶段介入，训练链路完全干净
+   - Gate A 可验证先验价值，失败则无痛 fallback
+   - 定位为 secondary reranker / uncertainty overlay
+5. **组合层**：不等权 Composite-softmax + 单票上限 + 可留现金 + 市场 regime gate；显式风险控制
+6. **工程可信度**：离线复现、固定种子、md5 自检、自适应 fallback、三窗口 postmortem 迭代
+
+---
+
+## 13. 开放问题（留待 W2/W3 迭代或赛事方澄清）
+
+1. 三窗口最终排名的聚合口径（平均 / 和 / 几何平均 / 中位数）—— 我们的架构对各口径鲁棒，但了解后可微调 allocation 的 γ_μ/γ_σ
+2. 是否允许在 W1 和 W2 之间观察到的实盘分数反馈进 CV loss？（伦理/规则层面需赛事方澄清）
+3. C_min 若 Day 2 消融显示无增益，W2 是否换成另一简约特征族（例如 analyst 一致预期修正？）
+4. 是否在 W2 尝试 Moirai-small 作为 FM 升级（多变量版，可输入股价 + 指数 + 换手率）
+
+---
+
+## 14. 下一步
+
+1. 用户 review 本设计文档
+2. 进入 `writing-plans` 技能，产出可执行的分步实现计划
+3. 按 §8 时间表开始 Day 1 实施
