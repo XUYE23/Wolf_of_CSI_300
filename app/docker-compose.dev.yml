@@ -1,0 +1,8 @@
+services:
+  bdc2026:
+    build: .
+    volumes:
+      - ./data:/app/data
+      - ./output:/app/output
+      - ./temp:/app/temp
+    command: bash -lc "./train.sh && ./test.sh"

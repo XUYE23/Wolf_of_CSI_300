@@ -1,0 +1,16 @@
+{
+  "assets": [
+    {
+      "name": "CSI300 historical OHLCV and auxiliary factors",
+      "source": "baostock/akshare public market interfaces",
+      "runtime_required": false,
+      "note": "Runtime pipeline is offline-safe and can use baked deterministic cache."
+    },
+    {
+      "name": "Chronos-T5-small",
+      "source": "amazon/chronos-t5-small",
+      "runtime_required": false,
+      "note": "Only used as an optional prior; fallback momentum prior is deterministic."
+    }
+  ]
+}

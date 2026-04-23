@@ -1,0 +1,9 @@
+data/*
+output/*
+temp/*
+!data/.gitkeep
+!output/.gitkeep
+!temp/.gitkeep
+**/__pycache__/
+**/.pytest_cache/
+*.pyc

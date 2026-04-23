@@ -1,0 +1,45 @@
+[project]
+name = "bdc2026"
+version = "0.1.0"
+description = "BDC2026 CSI300 weekly stock selection"
+readme = "readme.md"
+requires-python = ">=3.10,<3.13"
+dependencies = [
+    "akshare>=1.18.28",
+    "baostock>=0.8.9",
+    "pandas>=2.2.0",
+    "pyarrow>=15.0.0",
+    "numpy>=1.26.0",
+    "scipy>=1.11.0",
+    "scikit-learn>=1.4.0",
+    "torch==2.6.0",
+    "transformers>=4.40.0",
+    "accelerate>=0.30.0",
+    "ta-lib>=0.6.8",
+    "tqdm>=4.66.0",
+    "pyyaml>=6.0.1",
+    "tensorboard>=2.16.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-mock>=3.12.0",
+    "ruff>=0.4.0",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cu128", marker = "sys_platform == 'linux'" },
+    { index = "pytorch-cu128", marker = "sys_platform == 'win32'" },
+]
+
+[tool.pytest.ini_options]
+testpaths = ["code/tests"]
+pythonpath = ["code"]
+addopts = "-v --tb=short"
