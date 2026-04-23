@@ -1,0 +1,22 @@
+project:
+  name: bdc2026
+  horizon_days: 5
+data:
+  baked_raw_dir: model/baked/raw
+  feature_cache_dir: model/cache/features
+features:
+  winsor_quantile: 0.01
+  min_history: 20
+model:
+  d_model: 64
+  nhead: 4
+  num_layers: 2
+  dropout: 0.1
+training:
+  epochs: 2
+  batch_size: 32
+  learning_rate: 0.001
+portfolio:
+  top_k: 30
+  cash_buffer: 0.02
+  max_weight: 0.08

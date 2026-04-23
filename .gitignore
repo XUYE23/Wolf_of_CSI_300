@@ -43,3 +43,6 @@ Thumbs.db
 *.log
 wandb/
 tensorboard/
+
+# Generated submission archives
+submissions/*.tar
