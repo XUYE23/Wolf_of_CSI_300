@@ -1,0 +1,2 @@
+*.sh text eol=lf
+app/code/test/*.sh text eol=lf

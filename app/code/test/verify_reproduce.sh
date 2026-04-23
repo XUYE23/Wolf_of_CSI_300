@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+
 APP_ROOT="${1:-$(cd "$(dirname "$0")/../.." && pwd)}"
 cd "$APP_ROOT"
 
